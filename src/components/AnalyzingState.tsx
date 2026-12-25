@@ -2,9 +2,10 @@ import { Loader2 } from 'lucide-react';
 
 interface AnalyzingStateProps {
   documentCategory: string;
+  statusMessage?: string;
 }
 
-export function AnalyzingState({ documentCategory }: AnalyzingStateProps) {
+export function AnalyzingState({ documentCategory, statusMessage }: AnalyzingStateProps) {
   return (
     <div
       role="status"
@@ -12,7 +13,7 @@ export function AnalyzingState({ documentCategory }: AnalyzingStateProps) {
       className="mx-auto max-w-4xl px-5 py-12 sm:px-8 sm:py-16"
     >
       <div className="flex items-center gap-3.5">
-        <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#DCE0E7] bg-white">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#DCE0E7] bg-white">
           <Loader2 className="h-5 w-5 animate-spin text-[#1E3A5F]" aria-hidden="true" />
         </div>
         <div>
@@ -20,7 +21,8 @@ export function AnalyzingState({ documentCategory }: AnalyzingStateProps) {
             Analyzing your document...
           </h1>
           <p className="mt-0.5 text-sm text-[#4B5565]">
-            Reviewing your {documentCategory.toLowerCase()} for key clauses, lock-in terms, deposits, penalties, and deadlines.
+            {statusMessage ||
+              `Reviewing your ${documentCategory.toLowerCase()} for key clauses, lock-in terms, deposits, penalties, and deadlines.`}
           </p>
         </div>
       </div>

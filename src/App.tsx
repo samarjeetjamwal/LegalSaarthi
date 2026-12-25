@@ -4,11 +4,14 @@ import { DocumentInputView } from './components/DocumentInputView';
 import { Header } from './components/Header';
 import { ResultsView } from './components/ResultsView';
 import { analyzeDocument, askFollowupQuestion } from './lib/api';
+import type { UploadedFileSummary } from './lib/documents';
 import {
+  chunkAttachments,
   detectDocumentCategory,
   prepareDocumentText,
   type AnalysisResult,
   type FollowupTurn,
+  type MediaAttachment,
 } from './lib/legal';
 
 type AppMode = 'input' | 'loading' | 'results';
@@ -16,9 +19,14 @@ type AppMode = 'input' | 'loading' | 'results';
 export default function App() {
   const [mode, setMode] = useState<AppMode>('input');
   const [documentText, setDocumentText] = useState('');
+  const [attachments, setAttachments] = useState<MediaAttachment[]>([]);
+  const [fileSummaries, setFileSummaries] = useState<UploadedFileSummary[]>([]);
+  const [totalPages, setTotalPages] = useState(0);
+  const [totalScannedPages, setTotalScannedPages] = useState(0);
+
   const [analyzedText, setAnalyzedText] = useState('');
-  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
-  const [uploadedPageCount, setUploadedPageCount] = useState<number | null>(null);
+  const [analyzedAttachments, setAnalyzedAttachments] = useState<MediaAttachment[]>([]);
+  const [analysisStatus, setAnalysisStatus] = useState('');
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,22 +34,77 @@ export default function App() {
   const [followupLoading, setFollowupLoading] = useState(false);
   const [followupError, setFollowupError] = useState<string | null>(null);
 
+  const handleAddFiles = (payload: {
+    extractedText: string;
+    attachments: MediaAttachment[];
+    summaries: UploadedFileSummary[];
+    totalPages: number;
+    totalScannedPages: number;
+  }) => {
+    if (payload.extractedText) {
+      setDocumentText((prev) =>
+        prev.trim() ? `${prev.trim()}\n\n${payload.extractedText}` : payload.extractedText
+      );
+    }
+    if (payload.attachments.length > 0) {
+      setAttachments((prev) => [...prev, ...payload.attachments]);
+    }
+    setFileSummaries((prev) => [...prev, ...payload.summaries]);
+    setTotalPages((prev) => prev + payload.totalPages);
+    setTotalScannedPages((prev) => prev + payload.totalScannedPages);
+  };
+
+  const handleClearUploads = () => {
+    setAttachments([]);
+    setFileSummaries([]);
+    setTotalPages(0);
+    setTotalScannedPages(0);
+  };
+
   const handleAnalyze = async () => {
-    const prepared = prepareDocumentText(documentText);
-    if (!prepared.ok) {
-      setError(prepared.error);
+    const hasAttachments = attachments.length > 0;
+    const hasText = documentText.trim().length > 0;
+
+    if (!hasAttachments) {
+      const prepared = prepareDocumentText(documentText);
+      if (!prepared.ok) {
+        setError(prepared.error);
+        return;
+      }
+    } else if (!hasText && attachments.length === 0) {
+      setError('Please paste your document text or upload a PDF or image before analyzing.');
       return;
     }
 
     setError(null);
     setFollowupHistory([]);
     setFollowupError(null);
-    setAnalyzedText(prepared.text);
+    setAnalysisStatus(
+      hasAttachments && totalPages > 0
+        ? `Preparing all ${totalPages} ${totalPages === 1 ? 'page' : 'pages'} for analysis...`
+        : 'Analyzing your document...'
+    );
     setMode('loading');
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     try {
-      const analysis = await analyzeDocument(documentText);
+      const analysis = await analyzeDocument({
+        text: documentText,
+        attachments,
+        pageCount: totalPages > 0 ? totalPages : undefined,
+        scannedPages: totalScannedPages > 0 ? totalScannedPages : undefined,
+        onProgress: (status) => setAnalysisStatus(status),
+      });
+
+      const finalText = analysis.extractedText || documentText;
+      setAnalyzedText(finalText);
+      // Keep small attachment bundle only if no extracted text was returned (single-batch scanned PDF/image)
+      const singleBatchAttachments =
+        !finalText.trim() && attachments.length > 0 && chunkAttachments(attachments).length === 1
+          ? attachments
+          : [];
+      setAnalyzedAttachments(singleBatchAttachments);
+
       setResult(analysis);
       setMode('results');
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -56,7 +119,7 @@ export default function App() {
   };
 
   const handleAskFollowup = async (question: string) => {
-    if (!result || !analyzedText) return;
+    if (!result) return;
 
     const nextUserTurn: FollowupTurn = { role: 'user', text: question };
     const previousHistory = followupHistory;
@@ -69,6 +132,7 @@ export default function App() {
         question,
         text: analyzedText,
         summary: result.summary,
+        attachments: analyzedAttachments.length > 0 ? analyzedAttachments : undefined,
         history: previousHistory,
       });
       setFollowupHistory((prev) => [
@@ -81,7 +145,6 @@ export default function App() {
           ? err.message
           : 'Could not answer your question right now. Please try again.';
       setFollowupError(message);
-      // Roll back the pending user question so the user can retry cleanly
       setFollowupHistory(previousHistory);
     } finally {
       setFollowupLoading(false);
@@ -122,20 +185,23 @@ export default function App() {
           <DocumentInputView
             text={documentText}
             onTextChange={setDocumentText}
+            attachments={attachments}
+            fileSummaries={fileSummaries}
+            totalPages={totalPages}
+            totalScannedPages={totalScannedPages}
+            onAddFiles={handleAddFiles}
+            onClearUploads={handleClearUploads}
             onSubmit={handleAnalyze}
             error={error}
             onClearError={() => setError(null)}
-            uploadedFileName={uploadedFileName}
-            onUploadedFileChange={(name, pages) => {
-              setUploadedFileName(name);
-              setUploadedPageCount(pages ?? null);
-            }}
-            uploadedPageCount={uploadedPageCount}
           />
         )}
 
         {mode === 'loading' && (
-          <AnalyzingState documentCategory={detectedCategory} />
+          <AnalyzingState
+            documentCategory={detectedCategory}
+            statusMessage={analysisStatus}
+          />
         )}
 
         {mode === 'results' && result && (

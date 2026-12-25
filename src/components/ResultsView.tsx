@@ -189,7 +189,7 @@ export function ResultsView({
         >
           <Info className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <span>
-            This document exceeded 8,000 characters ({result.meta.originalLength.toLocaleString('en-IN')} chars). Only the first 8,000 characters were analyzed. To review later pages, paste those sections separately.
+            This document exceeded {result.meta.analyzedLength.toLocaleString('en-IN')} characters ({result.meta.originalLength.toLocaleString('en-IN')} chars total). The first {result.meta.analyzedLength.toLocaleString('en-IN')} characters were analyzed. To review later sections separately, paste or upload just those pages.
           </span>
         </div>
       )}
@@ -201,6 +201,22 @@ export function ResultsView({
       >
         <div className="flex flex-wrap items-center gap-2 text-xs text-[#667085]">
           <span className="font-medium text-[#1E3A5F]">{documentCategory}</span>
+          {result.meta?.pageCount ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                {result.meta.pageCount} {result.meta.pageCount === 1 ? 'page' : 'pages'}
+              </span>
+            </>
+          ) : null}
+          {result.meta?.scannedPages ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                {result.meta.scannedPages} scanned/image {result.meta.scannedPages === 1 ? 'page' : 'pages'} read
+              </span>
+            </>
+          ) : null}
           {result.meta?.analyzedLength ? (
             <>
               <span aria-hidden="true">·</span>

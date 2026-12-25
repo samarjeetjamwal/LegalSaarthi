@@ -7,6 +7,7 @@ import {
   ANALYZE_SYSTEM_INSTRUCTION,
   ANALYSIS_RESPONSE_SCHEMA,
   DEFAULT_DISCLAIMER,
+  EXTRACT_SYSTEM_INSTRUCTION,
   FOLLOWUP_SYSTEM_INSTRUCTION,
   MAX_DOCUMENT_CHARS,
   detectDocumentCategory,
@@ -14,10 +15,20 @@ import {
   normalizeAnalysisResponse,
   prepareDocumentText,
   type FollowupTurn,
+  type MediaAttachment,
 } from './src/lib/legal.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-helium';
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+]);
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -49,7 +60,13 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
   if (lower.includes('timeout') || lower.includes('deadline')) {
     return {
       status: 504,
-      message: 'The analysis took too long to respond. Please try pasting a shorter key section.',
+      message: 'The analysis took too long to respond. Try uploading fewer pages at a time or retrying.',
+    };
+  }
+  if (lower.includes('too large') || lower.includes('payload')) {
+    return {
+      status: 413,
+      message: 'The uploaded document pages are too large for a single request. Please retry with fewer pages per batch.',
     };
   }
 
@@ -57,6 +74,59 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
     status: 502,
     message: 'Could not analyze the document right now. Please try again in a moment.',
   };
+}
+
+function sanitizeAttachments(raw: unknown): MediaAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: MediaAttachment[] = [];
+
+  for (const item of raw.slice(0, 12)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawMime = typeof obj.mimeType === 'string' ? obj.mimeType.trim().toLowerCase() : '';
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const data = typeof obj.data === 'string' ? obj.data.trim() : '';
+    if (!ALLOWED_MIME_TYPES.has(mimeType) || data.length < 16) continue;
+
+    valid.push({
+      name: typeof obj.name === 'string' ? obj.name.trim().slice(0, 120) : 'document-page',
+      mimeType,
+      data,
+      ...(typeof obj.pageNumber === 'number' && Number.isFinite(obj.pageNumber)
+        ? { pageNumber: Math.max(1, Math.floor(obj.pageNumber)) }
+        : {}),
+    });
+  }
+
+  return valid;
+}
+
+type InteractionContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime_type: string; data: string }
+  | { type: 'document'; mime_type: string; data: string };
+
+function buildMediaBlocks(attachments: MediaAttachment[]): InteractionContentBlock[] {
+  const blocks: InteractionContentBlock[] = [];
+  for (const att of attachments) {
+    if (att.pageNumber) {
+      blocks.push({ type: 'text', text: `[Page ${att.pageNumber}${att.name ? ` — ${att.name}` : ''}]` });
+    }
+    if (att.mimeType === 'application/pdf') {
+      blocks.push({
+        type: 'document',
+        mime_type: 'application/pdf',
+        data: att.data,
+      });
+    } else {
+      blocks.push({
+        type: 'image',
+        mime_type: att.mimeType,
+        data: att.data,
+      });
+    }
+  }
+  return blocks;
 }
 
 function formatConversationHistory(history: unknown): string {
@@ -86,17 +156,106 @@ function formatConversationHistory(history: unknown): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, maxChars: MAX_DOCUMENT_CHARS });
+    res.json({ ok: true, maxChars: MAX_DOCUMENT_CHARS, maxPages: 100 });
+  });
+
+  // Batch OCR / multimodal page transcription for scanned PDFs and multi-page image uploads
+  app.post('/api/extract', async (req: Request, res: Response) => {
+    const attachments = sanitizeAttachments(req.body?.attachments);
+    if (attachments.length === 0) {
+      res.status(400).json({ error: 'No readable PDF or image pages were provided to extract.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to read scanned PDFs and images.',
+      });
+      return;
+    }
+
+    const input: InteractionContentBlock[] = [
+      ...buildMediaBlocks(attachments),
+      {
+        type: 'text',
+        text: 'Transcribe all visible text from the attached page(s) in exact order, keeping every number, date, Rupee amount, table row, clause heading, and fine print intact.',
+      },
+    ];
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: MODEL_NAME,
+        input,
+        system_instruction: EXTRACT_SYSTEM_INSTRUCTION,
+        store: false,
+        generation_config: {
+          thinking_level: 'low',
+        },
+      });
+
+      const text = interaction.output_text?.trim() || '';
+      if (!text) {
+        res.status(502).json({
+          error: 'Could not read text from the attached page(s). Please ensure the scan or photo is clear.',
+        });
+        return;
+      }
+
+      res.json({ text });
+    } catch (err) {
+      console.error('[/api/extract] Error:', err);
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   app.post('/api/analyze', async (req: Request, res: Response) => {
-    const prepared = prepareDocumentText(req.body?.text);
-    if (!prepared.ok) {
-      res.status(400).json({ error: prepared.error });
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const attachments = sanitizeAttachments(req.body?.attachments);
+    const pageCount =
+      typeof req.body?.pageCount === 'number' && Number.isFinite(req.body.pageCount)
+        ? Math.max(1, Math.floor(req.body.pageCount))
+        : undefined;
+    const scannedPages =
+      typeof req.body?.scannedPages === 'number' && Number.isFinite(req.body.scannedPages)
+        ? Math.max(0, Math.floor(req.body.scannedPages))
+        : undefined;
+
+    const hasAttachments = attachments.length > 0;
+    const hasText = rawText.trim().length > 0;
+
+    if (!hasText && !hasAttachments) {
+      res.status(400).json({
+        error: 'Please paste your document text or upload a PDF or image before analyzing.',
+      });
       return;
+    }
+
+    let textToAnalyze = '';
+    let originalLength = 0;
+    let analyzedLength = 0;
+    let truncated = false;
+
+    if (hasText && !hasAttachments) {
+      const prepared = prepareDocumentText(rawText);
+      if (!prepared.ok) {
+        res.status(400).json({ error: prepared.error });
+        return;
+      }
+      textToAnalyze = prepared.text;
+      originalLength = prepared.originalLength;
+      analyzedLength = prepared.analyzedLength;
+      truncated = prepared.truncated;
+    } else if (hasText) {
+      const normalized = rawText.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
+      originalLength = normalized.length;
+      truncated = normalized.length > MAX_DOCUMENT_CHARS;
+      textToAnalyze = truncated ? normalized.slice(0, MAX_DOCUMENT_CHARS) : normalized;
+      analyzedLength = textToAnalyze.length;
     }
 
     const ai = getGeminiClient();
@@ -107,17 +266,33 @@ async function startServer() {
       return;
     }
 
-    const documentCategory = detectDocumentCategory(prepared.text);
-    const truncationNote = prepared.truncated
-      ? `\n\n[Note: The uploaded document exceeded ${MAX_DOCUMENT_CHARS} characters. Only the first ${MAX_DOCUMENT_CHARS} characters are included below.]`
+    const documentCategory = detectDocumentCategory(textToAnalyze);
+    const truncationNote = truncated
+      ? `\n\n[Note: The document exceeded ${MAX_DOCUMENT_CHARS.toLocaleString('en-IN')} characters. Only the first ${MAX_DOCUMENT_CHARS.toLocaleString('en-IN')} characters are included below.]`
       : '';
+    const pageNote = pageCount ? ` (${pageCount} page${pageCount === 1 ? '' : 's'})` : '';
 
-    const prompt = `Analyze this Indian legal document (likely a ${documentCategory}) and return the structured JSON explanation.${truncationNote}\n\nDOCUMENT TEXT:\n"""\n${prepared.text}\n"""`;
+    const promptParts: string[] = [
+      `Analyze this entire Indian legal document${pageNote}${documentCategory !== 'Legal Document' ? ` (likely a ${documentCategory})` : ''}—read every page and attachment carefully—and return the structured JSON explanation.${truncationNote}`,
+    ];
+
+    if (textToAnalyze) {
+      promptParts.push('', `DOCUMENT TEXT:\n"""\n${textToAnalyze}\n"""`);
+    } else {
+      promptParts.push('', 'The document content is provided in the attached PDF/image page(s). Read every visible clause, number, date, stamp, and table carefully.');
+    }
+
+    const input: string | InteractionContentBlock[] = hasAttachments
+      ? [
+          ...buildMediaBlocks(attachments),
+          { type: 'text', text: promptParts.join('\n') },
+        ]
+      : promptParts.join('\n');
 
     try {
       const interaction = await ai.interactions.create({
         model: MODEL_NAME,
-        input: prompt,
+        input,
         system_instruction: ANALYZE_SYSTEM_INSTRUCTION,
         store: false,
         generation_config: {
@@ -140,11 +315,20 @@ async function startServer() {
 
       const jsonText = extractJsonFromText(rawOutput);
       const parsed = JSON.parse(jsonText);
+      const detectedCategory =
+        documentCategory !== 'Legal Document'
+          ? documentCategory
+          : detectDocumentCategory(
+              `${parsed?.summary || ''} ${(parsed?.key_clauses || []).map((c: { clause?: string }) => c?.clause || '').join(' ')}`
+            );
+
       const result = normalizeAnalysisResponse(parsed, {
-        originalLength: prepared.originalLength,
-        analyzedLength: prepared.analyzedLength,
-        truncated: prepared.truncated,
-        documentCategory,
+        originalLength,
+        analyzedLength,
+        truncated,
+        documentCategory: detectedCategory,
+        ...(pageCount ? { pageCount } : {}),
+        ...(typeof scannedPages === 'number' && scannedPages > 0 ? { scannedPages } : {}),
       });
 
       res.json(result);
@@ -167,8 +351,12 @@ async function startServer() {
       return;
     }
 
-    const prepared = prepareDocumentText(req.body?.text);
-    if (!prepared.ok) {
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const summary =
+      typeof req.body?.summary === 'string' ? req.body.summary.trim().slice(0, 3000) : '';
+    const attachments = sanitizeAttachments(req.body?.attachments);
+
+    if (!rawText && !summary && attachments.length === 0) {
       res.status(400).json({ error: 'Document context is missing. Please analyze a document first.' });
       return;
     }
@@ -181,14 +369,13 @@ async function startServer() {
       return;
     }
 
-    const summary =
-      typeof req.body?.summary === 'string' ? req.body.summary.trim().slice(0, 1500) : '';
+    const contextText = rawText ? rawText.slice(0, MAX_DOCUMENT_CHARS) : '';
     const historyBlock = formatConversationHistory(req.body?.history);
 
-    const promptParts = [
-      'DOCUMENT EXCERPT:',
-      `"""\n${prepared.text}\n"""`,
-    ];
+    const promptParts: string[] = [];
+    if (contextText) {
+      promptParts.push('DOCUMENT TEXT:', `"""\n${contextText}\n"""`);
+    }
     if (summary) {
       promptParts.push('', 'PRIOR SUMMARY:', summary);
     }
@@ -197,10 +384,18 @@ async function startServer() {
     }
     promptParts.push('', `USER QUESTION:\n${question}`);
 
+    const input: string | InteractionContentBlock[] =
+      attachments.length > 0
+        ? [
+            ...buildMediaBlocks(attachments),
+            { type: 'text', text: promptParts.join('\n') },
+          ]
+        : promptParts.join('\n');
+
     try {
       const interaction = await ai.interactions.create({
         model: MODEL_NAME,
-        input: promptParts.join('\n'),
+        input,
         system_instruction: FOLLOWUP_SYSTEM_INSTRUCTION,
         store: false,
         generation_config: {

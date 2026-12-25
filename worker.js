@@ -1,24 +1,35 @@
 /**
  * LegalSaathi — Cloudflare Worker API Proxy (worker.js)
  *
- * Stores GEMINI_API_KEY exclusively in Cloudflare Worker environment secrets
- * (`npx wrangler secret put GEMINI_API_KEY`), never in frontend code.
+ * Stores GEMINI_API_KEY exclusively in Cloudflare Worker environment secrets,
+ * never in frontend code.
  *
  * Endpoints:
- *   POST /api/analyze   { text: string }
- *   POST /api/followup  { question: string, text: string, summary?: string, history?: Array<{ role, text }> }
+ *   POST /api/extract   { attachments: [{ mimeType, data, name?, pageNumber? }] }
+ *   POST /api/analyze   { text?: string, attachments?: [...], pageCount?: number, scannedPages?: number }
+ *   POST /api/followup  { question: string, text?: string, summary?: string, attachments?: [...], history?: [...] }
  *   GET  /api/health
  */
 
-const MAX_DOCUMENT_CHARS = 8000;
+const MAX_DOCUMENT_CHARS = 200000;
 const MIN_DOCUMENT_CHARS = 30;
 const DEFAULT_DISCLAIMER =
   'This is not legal advice. Consult a lawyer for formal guidance.';
 const DEFAULT_MODEL = 'gemini-helium';
 
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+]);
+
 const ANALYZE_SYSTEM_PROMPT = `You are LegalSaathi, a calm and practical legal document explainer built specifically for everyday Indian users (renters, small business owners, freelancers, and salaried employees).
 
-Your job is to read the legal document excerpt provided by the user and explain it clearly in simple, natural Indian English (use everyday terms like "notice period", "security deposit", "lock-in period", "leave and licence", "GST notice", "CTC", "foreclosure charges", "Rs." / "₹" where helpful).
+Your job is to read the ENTIRE legal document provided (including all pages, scanned images, tables, annexures, stamps, schedules, and later clauses—not just page 1) and explain it clearly in simple, natural Indian English (use everyday terms like "notice period", "security deposit", "lock-in period", "leave and licence", "GST notice", "CTC", "foreclosure charges", "Rs." / "₹" where helpful).
 
 Rules:
 1. Write in simple, direct Indian English. Avoid heavy legal jargon — whenever a legal term appears in a snippet, explain what it actually means in day-to-day terms.
@@ -27,15 +38,24 @@ Rules:
    - GST notices / tax letters: tight reply deadlines (e.g., 7/15/30 days), interest and penalty exposure under Section 73/74/50, GSTR-1/2B/3B mismatches, ITC reversal, suspension of GSTIN.
    - Offer letters / employment contracts: bond or training recovery clauses, long notice periods or buyout terms, variable pay discretion, non-compete restrictions, IP assignment, probation termination terms.
    - Loan contracts: floating vs fixed interest resets, penal interest, foreclosure/prepayment charges, bounce charges, cross-default, NACH auto-debit clauses.
-3. Return ONLY valid JSON matching:
+3. For longer multi-page documents, cover critical clauses from across the whole document (beginning, middle, schedules/annexures, and end).
+4. Return ONLY valid JSON matching:
    {
-     "summary": "3-4 sentence plain English summary",
-     "key_clauses": [{"clause": "original text snippet", "meaning": "plain English explanation"}],
+     "summary": "3-5 sentence plain English summary",
+     "key_clauses": [{"clause": "original text snippet (with page ref if available)", "meaning": "plain English explanation"}],
      "risks": [{"risk": "description", "severity": "high|medium|low"}],
      "action_items": ["what the user should do next"],
      "disclaimer": "${DEFAULT_DISCLAIMER}"
    }
-4. Never invent clauses or numbers not present in the text.`;
+5. Never invent clauses or numbers not present in the text.`;
+
+const EXTRACT_SYSTEM_PROMPT = `You are a high-accuracy legal document reader and OCR transcriber for Indian legal documents (agreements, stamp paper deeds, GST notices, offer letters, loan contracts, annexures, receipts, and handwritten annotations).
+
+Transcribe ALL readable text from every attached page/image cleanly in exact page order.
+1. Preserve headings, clause numbers, dates, Rupee amounts (Rs. / ₹), percentages, names, GSTINs, deadlines, and table values accurately.
+2. Separate each page clearly with "--- Page X ---".
+3. Write "[illegible]" for blurry parts rather than guessing numbers.
+4. Output only the transcribed text.`;
 
 const FOLLOWUP_SYSTEM_PROMPT = `You are LegalSaathi, answering a follow-up question from an Indian user about a legal document they just uploaded or pasted.
 
@@ -66,44 +86,47 @@ function jsonResponse(body, status, corsHeaders) {
   });
 }
 
-function prepareText(raw) {
-  if (typeof raw !== 'string') {
-    return {
-      ok: false,
-      error: 'Please paste your document text or upload a readable PDF before analyzing.',
-    };
+function sanitizeAttachments(raw) {
+  if (!Array.isArray(raw)) return [];
+  const valid = [];
+  for (const item of raw.slice(0, 12)) {
+    if (!item || typeof item !== 'object') continue;
+    const rawMime = typeof item.mimeType === 'string' ? item.mimeType.trim().toLowerCase() : '';
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const data = typeof item.data === 'string' ? item.data.trim() : '';
+    if (!ALLOWED_MIME_TYPES.has(mimeType) || data.length < 16) continue;
+    valid.push({
+      name: typeof item.name === 'string' ? item.name.trim().slice(0, 120) : 'document-page',
+      mimeType,
+      data,
+      pageNumber:
+        typeof item.pageNumber === 'number' && Number.isFinite(item.pageNumber)
+          ? Math.max(1, Math.floor(item.pageNumber))
+          : undefined,
+    });
   }
-  const normalized = raw
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return valid;
+}
 
-  if (!normalized) {
-    return {
-      ok: false,
-      error: 'Please paste your document text or upload a PDF before analyzing.',
-    };
+function buildParts(attachments, textPrompt) {
+  const parts = [];
+  for (const att of attachments) {
+    if (att.pageNumber) {
+      parts.push({ text: `[Page ${att.pageNumber}${att.name ? ` — ${att.name}` : ''}]` });
+    }
+    parts.push({
+      inline_data: {
+        mime_type: att.mimeType,
+        data: att.data,
+      },
+    });
   }
-  if (normalized.length < MIN_DOCUMENT_CHARS) {
-    return {
-      ok: false,
-      error: `That snippet is too short (${normalized.length} characters). Please paste at least a paragraph or clause.`,
-    };
-  }
-  const truncated = normalized.length > MAX_DOCUMENT_CHARS;
-  const text = truncated ? normalized.slice(0, MAX_DOCUMENT_CHARS) : normalized;
-  return {
-    ok: true,
-    text,
-    originalLength: normalized.length,
-    analyzedLength: text.length,
-    truncated,
-  };
+  parts.push({ text: textPrompt });
+  return parts;
 }
 
 function detectCategory(text) {
-  const lower = text.toLowerCase();
+  const lower = String(text || '').toLowerCase();
   if (
     lower.includes('gstin') ||
     lower.includes('gstr-') ||
@@ -191,14 +214,14 @@ function normalizeAnalysis(raw, meta) {
   };
 }
 
-async function callGemini({ apiKey, model, systemInstruction, userText, expectJson }) {
+async function callGemini({ apiKey, model, systemInstruction, parts, expectJson }) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent`;
 
   const payload = {
     system_instruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: 'user', parts: [{ text: userText }] }],
+    contents: [{ role: 'user', parts }],
     ...(expectJson
       ? {
           generationConfig: {
@@ -244,7 +267,53 @@ export default {
     }
 
     if (url.pathname === '/api/health' && request.method === 'GET') {
-      return jsonResponse({ ok: true, maxChars: MAX_DOCUMENT_CHARS }, 200, corsHeaders);
+      return jsonResponse({ ok: true, maxChars: MAX_DOCUMENT_CHARS, maxPages: 100 }, 200, corsHeaders);
+    }
+
+    if (url.pathname === '/api/extract' && request.method === 'POST') {
+      if (!env.GEMINI_API_KEY) {
+        return jsonResponse(
+          { error: 'GEMINI_API_KEY is missing in Worker secrets.' },
+          503,
+          corsHeaders
+        );
+      }
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON request body.' }, 400, corsHeaders);
+      }
+
+      const attachments = sanitizeAttachments(body?.attachments);
+      if (attachments.length === 0) {
+        return jsonResponse(
+          { error: 'No readable PDF or image pages were provided.' },
+          400,
+          corsHeaders
+        );
+      }
+
+      try {
+        const text = await callGemini({
+          apiKey: env.GEMINI_API_KEY,
+          model: env.GEMINI_MODEL || DEFAULT_MODEL,
+          systemInstruction: EXTRACT_SYSTEM_PROMPT,
+          parts: buildParts(
+            attachments,
+            'Transcribe all visible text from the attached page(s) in exact order, keeping every number, date, Rupee amount, table row, clause heading, and fine print intact.'
+          ),
+          expectJson: false,
+        });
+        return jsonResponse({ text }, 200, corsHeaders);
+      } catch {
+        return jsonResponse(
+          { error: 'Could not read text from the attached pages right now. Please try again.' },
+          502,
+          corsHeaders
+        );
+      }
     }
 
     if (url.pathname === '/api/analyze' && request.method === 'POST') {
@@ -263,33 +332,81 @@ export default {
         return jsonResponse({ error: 'Invalid JSON request body.' }, 400, corsHeaders);
       }
 
-      const prepared = prepareText(body?.text);
-      if (!prepared.ok) {
-        return jsonResponse({ error: prepared.error }, 400, corsHeaders);
+      const rawText = typeof body?.text === 'string' ? body.text : '';
+      const attachments = sanitizeAttachments(body?.attachments);
+      const pageCount =
+        typeof body?.pageCount === 'number' && Number.isFinite(body.pageCount)
+          ? Math.max(1, Math.floor(body.pageCount))
+          : undefined;
+      const scannedPages =
+        typeof body?.scannedPages === 'number' && Number.isFinite(body.scannedPages)
+          ? Math.max(0, Math.floor(body.scannedPages))
+          : undefined;
+
+      if (!rawText.trim() && attachments.length === 0) {
+        return jsonResponse(
+          { error: 'Please paste your document text or upload a PDF or image before analyzing.' },
+          400,
+          corsHeaders
+        );
       }
 
-      const documentCategory = detectCategory(prepared.text);
-      const truncationNote = prepared.truncated
-        ? `\n\n[Note: Only the first ${MAX_DOCUMENT_CHARS} characters of the document were included.]`
+      let textToAnalyze = '';
+      let originalLength = 0;
+      let analyzedLength = 0;
+      let truncated = false;
+
+      if (rawText.trim()) {
+        const normalized = rawText.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
+        if (attachments.length === 0 && normalized.length < MIN_DOCUMENT_CHARS) {
+          return jsonResponse(
+            { error: `That snippet is too short (${normalized.length} characters). Please paste at least a paragraph.` },
+            400,
+            corsHeaders
+          );
+        }
+        originalLength = normalized.length;
+        truncated = normalized.length > MAX_DOCUMENT_CHARS;
+        textToAnalyze = truncated ? normalized.slice(0, MAX_DOCUMENT_CHARS) : normalized;
+        analyzedLength = textToAnalyze.length;
+      }
+
+      const documentCategory = detectCategory(textToAnalyze);
+      const pageNote = pageCount ? ` (${pageCount} pages)` : '';
+      const truncationNote = truncated
+        ? `\n\n[Note: Only the first ${MAX_DOCUMENT_CHARS.toLocaleString('en-IN')} characters of the document were included.]`
         : '';
 
+      const promptText = textToAnalyze
+        ? `Analyze this entire Indian legal document${pageNote} and return the structured JSON explanation.${truncationNote}\n\nDOCUMENT TEXT:\n"""\n${textToAnalyze}\n"""`
+        : `Analyze this entire Indian legal document${pageNote} from the attached PDF/image page(s) and return the structured JSON explanation.`;
+
       try {
-        const rawText = await callGemini({
+        const rawOut = await callGemini({
           apiKey: env.GEMINI_API_KEY,
           model: env.GEMINI_MODEL || DEFAULT_MODEL,
           systemInstruction: ANALYZE_SYSTEM_PROMPT,
-          userText: `Analyze this Indian legal document (likely a ${documentCategory}) and return the structured JSON explanation.${truncationNote}\n\nDOCUMENT TEXT:\n"""\n${prepared.text}\n"""`,
+          parts: attachments.length > 0 ? buildParts(attachments, promptText) : [{ text: promptText }],
           expectJson: true,
         });
-        const parsed = JSON.parse(extractJson(rawText));
+        const parsed = JSON.parse(extractJson(rawOut));
+        const finalCategory =
+          documentCategory !== 'Legal Document'
+            ? documentCategory
+            : detectCategory(
+                `${parsed?.summary || ''} ${(parsed?.key_clauses || []).map((c) => c?.clause || '').join(' ')}`
+              );
+
         const normalized = normalizeAnalysis(parsed, {
-          originalLength: prepared.originalLength,
-          analyzedLength: prepared.analyzedLength,
-          truncated: prepared.truncated,
-          documentCategory,
+          originalLength,
+          analyzedLength,
+          truncated,
+          documentCategory: finalCategory,
+          ...(pageCount ? { pageCount } : {}),
+          ...(typeof scannedPages === 'number' && scannedPages > 0 ? { scannedPages } : {}),
         });
         return jsonResponse(normalized, 200, corsHeaders);
-      } catch (err) {
+      } catch {
         return jsonResponse(
           { error: 'Could not analyze the document right now. Please try again.' },
           502,
@@ -323,8 +440,11 @@ export default {
         );
       }
 
-      const prepared = prepareText(body?.text);
-      if (!prepared.ok) {
+      const rawText = typeof body?.text === 'string' ? body.text.trim().slice(0, MAX_DOCUMENT_CHARS) : '';
+      const summary = typeof body?.summary === 'string' ? body.summary.trim().slice(0, 3000) : '';
+      const attachments = sanitizeAttachments(body?.attachments);
+
+      if (!rawText && !summary && attachments.length === 0) {
         return jsonResponse(
           { error: 'Document context is missing. Please analyze a document first.' },
           400,
@@ -332,7 +452,6 @@ export default {
         );
       }
 
-      const summary = typeof body?.summary === 'string' ? body.summary.trim().slice(0, 1500) : '';
       const history = Array.isArray(body?.history)
         ? body.history
             .slice(-6)
@@ -342,8 +461,7 @@ export default {
         : '';
 
       const prompt = [
-        'DOCUMENT EXCERPT:',
-        `"""\n${prepared.text}\n"""`,
+        rawText ? `DOCUMENT TEXT:\n"""\n${rawText}\n"""` : '',
         summary ? `\nPRIOR SUMMARY:\n${summary}` : '',
         history ? `\nPREVIOUS FOLLOW-UP CHAT:\n${history}` : '',
         `\nUSER QUESTION:\n${question}`,
@@ -356,7 +474,7 @@ export default {
           apiKey: env.GEMINI_API_KEY,
           model: env.GEMINI_MODEL || DEFAULT_MODEL,
           systemInstruction: FOLLOWUP_SYSTEM_PROMPT,
-          userText: prompt,
+          parts: attachments.length > 0 ? buildParts(attachments, prompt) : [{ text: prompt }],
           expectJson: false,
         });
         return jsonResponse({ answer, disclaimer: DEFAULT_DISCLAIMER }, 200, corsHeaders);
@@ -369,7 +487,6 @@ export default {
       }
     }
 
-    // In Cloudflare Pages / Workers with static assets, fall back to index.html if configured
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }

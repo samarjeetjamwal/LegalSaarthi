@@ -1,5 +1,12 @@
-export const MAX_DOCUMENT_CHARS = 8000;
+export const MAX_DOCUMENT_CHARS = 200000;
 export const MIN_DOCUMENT_CHARS = 30;
+export const MAX_PDF_PAGES = 100;
+export const MAX_UPLOAD_IMAGES = 60;
+export const MAX_PDF_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024; // 20 MB per photo before compression
+export const INLINE_ATTACHMENT_BATCH_SIZE = 6;
+export const INLINE_ATTACHMENT_MAX_BYTES = 6 * 1024 * 1024; // 6 MB batch ceiling
+
 export const DEFAULT_DISCLAIMER =
   'This is not legal advice. Consult a lawyer for formal guidance.';
 
@@ -15,11 +22,20 @@ export interface RiskItem {
   severity: RiskSeverity;
 }
 
+export interface MediaAttachment {
+  name: string;
+  mimeType: string;
+  data: string; // base64 without data: prefix
+  pageNumber?: number;
+}
+
 export interface AnalysisMeta {
   originalLength: number;
   analyzedLength: number;
   truncated: boolean;
   documentCategory: string;
+  pageCount?: number;
+  scannedPages?: number;
 }
 
 export interface AnalysisResult {
@@ -29,6 +45,7 @@ export interface AnalysisResult {
   action_items: string[];
   disclaimer: string;
   meta?: AnalysisMeta;
+  extractedText?: string;
 }
 
 export interface FollowupTurn {
@@ -43,7 +60,7 @@ export interface FollowupResponse {
 
 export const ANALYZE_SYSTEM_INSTRUCTION = `You are LegalSaathi, a calm and practical legal document explainer built specifically for everyday Indian users (renters, small business owners, freelancers, and salaried employees).
 
-Your job is to read the legal document excerpt provided by the user and explain it clearly in simple, natural Indian English (use everyday terms like "notice period", "security deposit", "lock-in period", "leave and licence", "GST notice", "CTC", "foreclosure charges", "₹" / "Rs." where helpful).
+Your job is to read the ENTIRE legal document provided (including all pages, scanned images, tables, annexures, stamps, schedules, and later clauses—not just page 1) and explain it clearly in simple, natural Indian English (use everyday terms like "notice period", "security deposit", "lock-in period", "leave and licence", "GST notice", "CTC", "foreclosure charges", "Rs." / "₹" where helpful).
 
 Rules:
 1. Write in simple, direct Indian English. Avoid heavy legalese ("hereinafter", "indemnify", "force majeure") — whenever a legal phrase appears in a snippet, explain what it actually means in day-to-day terms.
@@ -51,21 +68,31 @@ Rules:
    - Rental / Leave & Licence agreements: lock-in period penalties, notice period mismatches, unilateral eviction or rent hike clauses, security deposit forfeiture or delayed refund, painting/repair deductions, society charges, stamp duty and registration gaps (especially beyond 11 months).
    - GST notices / tax letters: tight reply deadlines (e.g., 7/15/30 days), interest and penalty exposure under Section 73/74/50, mismatch between GSTR-1/2B/3B, ITC reversal, suspension of GSTIN, proper officer jurisdiction.
    - Offer letters / employment contracts: bond or training recovery clauses, long notice periods or buyout terms, variable pay/bonus discretion, non-compete/non-solicitation restrictions, IP assignment, probation termination terms, PF/gratuity deductions.
-   - Loan agreements / NBFC contracts: floating vs fixed interest resets, penal interest/late fees, foreclosure/prepayment charges, bounce charges, collateral/guarantee liability, auto-debit (NACH/e-mandate) rights, arbitration seat clauses.
-   - General agreements: one-sided termination, automatic renewal, unlimited liability, jurisdiction in a distant city.
-3. Return ONLY valid JSON matching the required schema:
-   - "summary": 3-4 clear sentences summarizing what this document is, the core money/time obligations, and the biggest catch to watch out for.
-   - "key_clauses": 4 to 8 most important clauses. Copy a short verbatim snippet from the document in "clause" and give a crisp, jargon-free explanation in "meaning".
-   - "risks": 2 to 6 concrete risks with "severity" set strictly to "high", "medium", or "low".
-   - "action_items": 3 to 6 practical next steps the user should take before signing or replying.
+   - Loan agreements / NBFC contracts: floating vs fixed interest resets, penal interest/late fees, foreclosure/prepayment charges, bounce charges, collateral/guarantee liability, auto-debit (NACH/e-mandate) rights, arbitration seat clauses, cross-default clauses.
+   - General agreements: one-sided termination, automatic renewal, unlimited liability, jurisdiction in a distant city, annexure/schedule traps.
+3. For longer multi-page documents, cover the most critical clauses from across the whole document (beginning, middle, schedules/annexures, and end).
+4. Return ONLY valid JSON matching the required schema:
+   - "summary": 3-5 clear sentences summarizing what this document is, the core money/time obligations, and the biggest catches to watch out for.
+   - "key_clauses": 5 to 12 most important clauses (more for longer multi-page documents). Copy a short verbatim snippet from the document in "clause" (mention the page number if visible) and give a crisp, jargon-free explanation in "meaning".
+   - "risks": 2 to 8 concrete risks with "severity" set strictly to "high", "medium", or "low".
+   - "action_items": 3 to 7 practical next steps the user should take before signing or replying.
    - "disclaimer": "${DEFAULT_DISCLAIMER}"
-4. Never invent clauses or numbers that are not present in the text. If a critical term (like refund timeline or reply deadline) is missing from the excerpt, point out that its absence is itself a risk.`;
+5. Never invent clauses or numbers that are not present in the document. If a critical term (like refund timeline or reply deadline) is missing, point out that its absence is itself a risk.`;
+
+export const EXTRACT_SYSTEM_INSTRUCTION = `You are a high-accuracy legal document reader and OCR transcriber for Indian legal documents (agreements, stamp paper deeds, GST notices, offer letters, loan contracts, annexures, receipts, and handwritten annotations).
+
+Transcribe ALL readable text from every attached page/image cleanly in exact page order.
+Rules:
+1. Preserve headings, clause numbers, dates, Rupee amounts (Rs. / ₹), percentages, names, GSTINs, deadlines, and table values accurately.
+2. Separate each page clearly with a line like "--- Page X ---" (use the supplied page number hints when given).
+3. If any part of a scan is blurry or illegible, write "[illegible]" rather than guessing numbers or names.
+4. Do not summarize, comment, or omit fine print, footnotes, or annexures—output the transcribed text only.`;
 
 export const FOLLOWUP_SYSTEM_INSTRUCTION = `You are LegalSaathi, answering a follow-up question from an Indian user about a legal document they just uploaded or pasted.
 
 Rules:
 1. Reply in clear, friendly, simple Indian English without heavy legal jargon.
-2. Anchor your answer strictly in the provided document text and summary. Quote or point to the relevant clause/number when present, and clearly state if the document does not mention that detail.
+2. Anchor your answer strictly in the provided document text and summary. Quote or point to the relevant clause/page/number when present, and clearly state if the document does not mention that detail.
 3. Mention practical Indian-context nuances where relevant (e.g., typical lock-in or deposit practices, GST portal response timelines, notice buyouts, RBI fair practices norms for loans) without giving definitive legal advice or predicting court outcomes.
 4. Keep the answer concise: 2 to 5 crisp sentences, or short plain-text bullet points if listing steps. Write in plain text without markdown formatting (no **asterisks** or code fences).
 5. Remind the user softly only when the question asks for formal dispute strategy to verify with a qualified lawyer or CA.`;
@@ -75,17 +102,17 @@ export const ANALYSIS_RESPONSE_SCHEMA = {
   properties: {
     summary: {
       type: 'string',
-      description: '3-4 sentence plain Indian English summary of the document.',
+      description: '3-5 sentence plain Indian English summary of the entire document.',
     },
     key_clauses: {
       type: 'array',
-      description: 'Important clauses extracted from the document with plain English meanings.',
+      description: 'Important clauses extracted across the document with plain English meanings.',
       items: {
         type: 'object',
         properties: {
           clause: {
             type: 'string',
-            description: 'Short original text snippet quoted from the document.',
+            description: 'Short original text snippet quoted from the document (with page ref if available).',
           },
           meaning: {
             type: 'string',
@@ -146,7 +173,7 @@ export function prepareDocumentText(raw: unknown): PreparedDocument {
   if (typeof raw !== 'string') {
     return {
       ok: false,
-      error: 'Please paste your document text or upload a readable PDF before analyzing.',
+      error: 'Please paste your document text or upload a PDF or image before analyzing.',
     };
   }
 
@@ -159,14 +186,14 @@ export function prepareDocumentText(raw: unknown): PreparedDocument {
   if (!normalized) {
     return {
       ok: false,
-      error: 'Please paste your document text or upload a PDF before analyzing.',
+      error: 'Please paste your document text or upload a PDF or image before analyzing.',
     };
   }
 
   if (normalized.length < MIN_DOCUMENT_CHARS) {
     return {
       ok: false,
-      error: `That snippet is too short (${normalized.length} characters). Please paste at least a paragraph or clause so LegalSaathi can explain it properly.`,
+      error: `That snippet is too short (${normalized.length} characters). Please paste at least a paragraph or upload a document file.`,
     };
   }
 
@@ -180,6 +207,82 @@ export function prepareDocumentText(raw: unknown): PreparedDocument {
     analyzedLength: text.length,
     truncated,
   };
+}
+
+export function isSupportedDocumentFile(file: {
+  name: string;
+  type: string;
+}): 'pdf' | 'image' | null {
+  const nameLower = file.name.toLowerCase();
+  const typeLower = (file.type || '').toLowerCase();
+
+  if (typeLower === 'application/pdf' || nameLower.endsWith('.pdf')) {
+    return 'pdf';
+  }
+
+  if (
+    typeLower.startsWith('image/') &&
+    ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/bmp'].includes(
+      typeLower
+    )
+  ) {
+    return 'image';
+  }
+
+  if (/\.(jpe?g|png|webp|gif|bmp)$/i.test(nameLower)) {
+    return 'image';
+  }
+
+  return null;
+}
+
+export function chunkAttachments(
+  attachments: MediaAttachment[],
+  maxPerBatch = INLINE_ATTACHMENT_BATCH_SIZE,
+  maxBytesPerBatch = INLINE_ATTACHMENT_MAX_BYTES
+): MediaAttachment[][] {
+  const batches: MediaAttachment[][] = [];
+  let current: MediaAttachment[] = [];
+  let currentBytes = 0;
+
+  for (const item of attachments) {
+    const itemBytes = estimateBase64Bytes(item.data);
+    if (
+      current.length > 0 &&
+      (current.length >= maxPerBatch || currentBytes + itemBytes > maxBytesPerBatch)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+
+  if (current.length > 0) {
+    batches.push(current);
+  }
+
+  return batches;
+}
+
+export function estimateBase64Bytes(base64: string): number {
+  const len = base64.length;
+  if (len === 0) return 0;
+  let padding = 0;
+  if (base64.endsWith('==')) padding = 2;
+  else if (base64.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
+export function combinePageTexts(
+  pages: Array<{ pageNumber: number; text: string }>
+): string {
+  return [...pages]
+    .filter((p) => p.text.trim().length > 0)
+    .sort((a, b) => a.pageNumber - b.pageNumber)
+    .map((p) => `--- Page ${p.pageNumber} ---\n${p.text.trim()}`)
+    .join('\n\n');
 }
 
 export function extractJsonFromText(raw: string): string {
@@ -224,7 +327,8 @@ export function sortRisksBySeverity(risks: RiskItem[]): RiskItem[] {
 
 export function normalizeAnalysisResponse(
   raw: unknown,
-  meta?: AnalysisMeta
+  meta?: AnalysisMeta,
+  extractedText?: string
 ): AnalysisResult {
   const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
 
@@ -281,6 +385,7 @@ export function normalizeAnalysisResponse(
     action_items,
     disclaimer,
     ...(meta ? { meta } : {}),
+    ...(extractedText ? { extractedText } : {}),
   };
 }
 
