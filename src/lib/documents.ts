@@ -32,8 +32,8 @@ export interface ProcessedBatchResult {
 }
 
 const MIN_TEXT_CHARS_PER_PAGE = 40;
-const PDF_RENDER_MAX_EDGE = 1350;
-const IMAGE_MAX_EDGE = 1550;
+const PDF_RENDER_MAX_EDGE = 1150;
+const IMAGE_MAX_EDGE = 1350;
 
 function readBlobAsBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -56,6 +56,24 @@ function canvasToJpegBase64(canvas: HTMLCanvasElement, quality: number): string 
   const dataUrl = canvas.toDataURL('image/jpeg', quality);
   const commaIndex = dataUrl.indexOf(',');
   return commaIndex !== -1 ? dataUrl.slice(commaIndex + 1) : dataUrl;
+}
+
+function applyReadableGrayscale(ctx: CanvasRenderingContext2D, width: number, height: number) {
+  try {
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const data = imageData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      // Slight contrast boost keeps printed text crisp while compressing paper grain cleanly
+      const boosted = Math.max(0, Math.min(255, Math.round((gray - 128) * 1.18 + 134)));
+      data[i] = boosted;
+      data[i + 1] = boosted;
+      data[i + 2] = boosted;
+    }
+    ctx.putImageData(imageData, 0, 0);
+  } catch {
+    // Keep original colors if canvas pixel read is unavailable
+  }
 }
 
 async function compressImageFile(file: File): Promise<MediaAttachment> {
@@ -84,8 +102,7 @@ async function compressImageFile(file: File): Promise<MediaAttachment> {
     ctx.drawImage(bitmap, 0, 0, targetW, targetH);
     bitmap.close();
 
-    const jpegData = canvasToJpegBase64(canvas, 0.78);
-    // Free canvas backing store immediately
+    const jpegData = canvasToJpegBase64(canvas, 0.72);
     canvas.width = 0;
     canvas.height = 0;
 
@@ -95,7 +112,6 @@ async function compressImageFile(file: File): Promise<MediaAttachment> {
       data: jpegData,
     };
   } catch {
-    // Fallback if createImageBitmap does not decode the format
     const raw = await readBlobAsBase64(file);
     return {
       name: file.name,
@@ -112,7 +128,7 @@ async function renderPdfPageToJpeg(
 ): Promise<MediaAttachment> {
   const baseViewport = page.getViewport({ scale: 1 });
   const longestEdge = Math.max(baseViewport.width, baseViewport.height, 1);
-  const scale = Math.min(2.0, Math.max(0.8, PDF_RENDER_MAX_EDGE / longestEdge));
+  const scale = Math.min(1.8, Math.max(0.75, PDF_RENDER_MAX_EDGE / longestEdge));
   const viewport = page.getViewport({ scale });
 
   const canvas = document.createElement('canvas');
@@ -133,7 +149,8 @@ async function renderPdfPageToJpeg(
     viewport,
   }).promise;
 
-  const data = canvasToJpegBase64(canvas, 0.72);
+  applyReadableGrayscale(ctx, canvas.width, canvas.height);
+  const data = canvasToJpegBase64(canvas, 0.65);
   // Release memory promptly for 50–100 page PDFs
   canvas.width = 0;
   canvas.height = 0;
@@ -213,6 +230,50 @@ async function extractPdfFile(
   let scannedPages = 0;
 
   try {
+    // Quick check: if a PDF <= 8 MB has no embedded text on its opening pages,
+    // send the original PDF directly so Gemini reads all pages in a single call.
+    if (file.size <= 8 * 1024 * 1024) {
+      const sampleCount = Math.min(3, totalToRead);
+      let sampleHasText = false;
+      for (let s = 1; s <= sampleCount; s += 1) {
+        const p = await pdf.getPage(s);
+        try {
+          const content = await p.getTextContent();
+          const txt = content.items
+            .map((item) => ('str' in item && typeof item.str === 'string' ? item.str : ''))
+            .join(' ')
+            .trim();
+          if (txt.length >= MIN_TEXT_CHARS_PER_PAGE) {
+            sampleHasText = true;
+          }
+        } catch {
+          // ignore probe error
+        }
+        p.cleanup();
+        if (sampleHasText) break;
+      }
+
+      if (!sampleHasText) {
+        onProgress?.(`Preparing all ${totalToRead} scanned pages for direct AI reading...`);
+        const base64Pdf = await readBlobAsBase64(file);
+        return {
+          pageTexts: [],
+          attachments: [
+            {
+              name: file.name,
+              mimeType: 'application/pdf',
+              data: base64Pdf,
+              pageNumber: pageOffset + 1,
+            },
+          ],
+          pageCount: totalToRead,
+          textPages: 0,
+          scannedPages: totalToRead,
+          usedNativePdfFallback: true,
+        };
+      }
+    }
+
     for (let i = 1; i <= totalToRead; i += 1) {
       const globalPageNum = pageOffset + i;
       onProgress?.(`Reading "${file.name}" — page ${i} of ${totalToRead}...`);
@@ -239,13 +300,12 @@ async function extractPdfFile(
         pageTexts.push({ pageNumber: globalPageNum, text: extracted });
         textPages += 1;
       } else {
-        // Page appears to be scanned / image-only / table graphic — render to JPEG for Gemini Vision OCR
+        // Page appears to be scanned / image-only / table graphic — render to compressed grayscale JPEG
         try {
           const img = await renderPdfPageToJpeg(page, file.name, globalPageNum);
           attachments.push(img);
           scannedPages += 1;
         } catch {
-          // Keep whatever minimal text existed if rendering somehow failed
           if (extracted.length > 0) {
             pageTexts.push({ pageNumber: globalPageNum, text: extracted });
             textPages += 1;

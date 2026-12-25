@@ -307,10 +307,19 @@ export default {
           expectJson: false,
         });
         return jsonResponse({ text }, 200, corsHeaders);
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        const statusMatch = msg.match(/Gemini API (\d{3})/);
+        const status = statusMatch ? Number(statusMatch[1]) : 502;
+        const safeStatus = status === 429 ? 429 : status === 413 ? 413 : 502;
         return jsonResponse(
-          { error: 'Could not read text from the attached pages right now. Please try again.' },
-          502,
+          {
+            error:
+              safeStatus === 429
+                ? 'Rate limit reached while reading pages. Retrying shortly.'
+                : `Could not read text from the attached pages (${statusMatch ? `API ${statusMatch[1]}` : 'upstream error'}). Please try again.`,
+          },
+          safeStatus,
           corsHeaders
         );
       }

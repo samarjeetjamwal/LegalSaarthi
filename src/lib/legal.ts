@@ -4,8 +4,8 @@ export const MAX_PDF_PAGES = 100;
 export const MAX_UPLOAD_IMAGES = 60;
 export const MAX_PDF_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
 export const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024; // 20 MB per photo before compression
-export const INLINE_ATTACHMENT_BATCH_SIZE = 6;
-export const INLINE_ATTACHMENT_MAX_BYTES = 6 * 1024 * 1024; // 6 MB batch ceiling
+export const INLINE_ATTACHMENT_BATCH_SIZE = 4;
+export const INLINE_ATTACHMENT_MAX_BYTES = 2 * 1024 * 1024; // 2 MB binary (~2.7 MB JSON) proxy-safe ceiling
 
 export const DEFAULT_DISCLAIMER =
   'This is not legal advice. Consult a lawyer for formal guidance.';
