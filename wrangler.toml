@@ -1,0 +1,11 @@
+name = "legalsaathi-api"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Configure ALLOWED_ORIGIN to your custom domain once live (e.g. "https://legalsaathi.in")
+ALLOWED_ORIGIN = "*"
+GEMINI_MODEL = "gemini-helium"
+
+# Set your API key securely via Wrangler CLI (never commit keys here):
+#   npx wrangler secret put GEMINI_API_KEY

@@ -1,0 +1,6 @@
+{
+  "name": "LegalSaathi",
+  "description": "Plain-English Indian legal document explainer for renters, small business owners, and employees.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
