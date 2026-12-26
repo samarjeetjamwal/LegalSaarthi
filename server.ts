@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
@@ -19,7 +19,7 @@ import {
 } from './src/lib/legal.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-helium';
+const PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
   'image/jpeg',
@@ -29,6 +29,15 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/gif',
   'image/bmp',
 ]);
+
+// Free-tier resilient failover chain (no paid-only models).
+// gemini-3.5-flash-lite leads because gemini-helium has a tight 20 RPD free-tier cap.
+const MODEL_CANDIDATES = Array.from(
+  new Set([PRIMARY_MODEL, 'gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'])
+);
+
+// Per-model cooldown tracker so rate-limited models are skipped immediately (0ms delay)
+const modelCooldownUntil = new Map<string, number>();
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -41,29 +50,216 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function parseRetryCooldownMs(message: string): number {
+  const hours = message.match(/(\d+)h/);
+  const mins = message.match(/(\d+)m/);
+  const secs = message.match(/(\d+)s/);
+  if (hours || mins || secs) {
+    const totalMs =
+      (hours ? Number(hours[1]) * 3600 : 0) * 1000 +
+      (mins ? Number(mins[1]) * 60 : 0) * 1000 +
+      (secs ? Number(secs[1]) : 0) * 1000;
+    // Cap in-memory cooldown at 15 minutes so recovering tiers get re-probed automatically
+    return Math.min(Math.max(totalMs, 15_000), 15 * 60 * 1000);
+  }
+  return 60_000;
+}
+
+function extractErrorStatus(err: unknown): number {
+  if (err && typeof err === 'object' && 'status' in err) {
+    const s = Number((err as { status?: unknown }).status);
+    if (Number.isFinite(s) && s >= 400 && s < 600) return s;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(/\b(400|401|403|404|413|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : 0;
+}
+
+function getPreferredThinkingLevel(model: string, task: 'extract' | 'analyze' | 'followup'): 'minimal' | 'low' {
+  // gemini-4-hydrogen rejects "minimal"; always use "low" there.
+  if (model === 'gemini-4-hydrogen') return 'low';
+  if (task === 'extract') return 'minimal';
+  return model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+}
+
+type InteractionContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime_type: string; data: string }
+  | { type: 'document'; mime_type: string; data: string };
+
+function extractInteractionText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== 'object') return '';
+  const obj = interaction as Record<string, unknown>;
+  if (typeof obj.output_text === 'string' && obj.output_text.trim()) {
+    return obj.output_text.trim();
+  }
+  if (Array.isArray(obj.outputs)) {
+    const parts = obj.outputs
+      .map((item) =>
+        item && typeof item === 'object' && typeof (item as Record<string, unknown>).text === 'string'
+          ? String((item as Record<string, unknown>).text)
+          : ''
+      )
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('\n').trim();
+  }
+  if (Array.isArray(obj.output)) {
+    const parts: string[] = [];
+    for (const block of obj.output) {
+      if (!block || typeof block !== 'object') continue;
+      const content = (block as Record<string, unknown>).content;
+      if (!Array.isArray(content)) continue;
+      for (const piece of content) {
+        if (piece && typeof piece === 'object' && typeof (piece as Record<string, unknown>).text === 'string') {
+          parts.push(String((piece as Record<string, unknown>).text));
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join('\n').trim();
+  }
+  return '';
+}
+
+async function runGeminiWithFailover(params: {
+  ai: GoogleGenAI;
+  task: 'extract' | 'analyze' | 'followup';
+  input: string | InteractionContentBlock[];
+  systemInstruction: string;
+  jsonSchema?: typeof ANALYSIS_RESPONSE_SCHEMA;
+}): Promise<{ text: string; modelUsed: string }> {
+  const { ai, task, input, systemInstruction, jsonSchema } = params;
+  const now = Date.now();
+
+  // Order non-cooled-down models first; still try cooled-down ones as last resort
+  const available = MODEL_CANDIDATES.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const ordered = available.length > 0 ? available : MODEL_CANDIDATES;
+
+  let lastErr: unknown;
+
+  for (const model of ordered) {
+    const thinkingLevel = getPreferredThinkingLevel(model, task);
+
+    try {
+      const requestPayload: Record<string, unknown> = {
+        model,
+        input,
+        system_instruction: systemInstruction,
+        store: false,
+        stream: false,
+        generation_config: {
+          thinking_level: thinkingLevel,
+        },
+        ...(jsonSchema
+          ? {
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: jsonSchema,
+              },
+            }
+          : {}),
+      };
+
+      // maxRetries: 0 fails over immediately on 429 instead of stalling 33s inside SDK retries
+      const interaction = await ai.interactions.create(
+        requestPayload as unknown as Parameters<typeof ai.interactions.create>[0],
+        { maxRetries: 0 } as unknown as Parameters<typeof ai.interactions.create>[1]
+      );
+
+      const outputText = extractInteractionText(interaction);
+      if (!outputText) {
+        lastErr = new Error(`Model ${model} returned an empty response.`);
+        continue;
+      }
+
+      // Clear any stale cooldown on success
+      modelCooldownUntil.delete(model);
+      return { text: outputText, modelUsed: model };
+    } catch (err) {
+      lastErr = err;
+      const status = extractErrorStatus(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const lower = rawMsg.toLowerCase();
+
+      // Invalid/unauthorized API key fails across every model — stop immediately
+      if (
+        status === 401 ||
+        status === 403 ||
+        lower.includes('api_key_invalid') ||
+        lower.includes('permission_denied')
+      ) {
+        throw err;
+      }
+
+      if (status === 429 || lower.includes('resource_exhausted') || lower.includes('rate limit')) {
+        const cooldownMs = parseRetryCooldownMs(rawMsg);
+        modelCooldownUntil.set(model, Date.now() + cooldownMs);
+        console.warn(`[gemini-failover] ${model} rate-limited (429), cooling down ${Math.round(cooldownMs / 1000)}s; trying next model.`);
+        continue;
+      }
+
+      // If schema or thinking_level caused a 400 on this model, try plain fallback once
+      if (status === 400 && (jsonSchema || thinkingLevel === 'minimal')) {
+        try {
+          const fallbackPayload: Record<string, unknown> = {
+            model,
+            input,
+            system_instruction: jsonSchema
+              ? `${systemInstruction}\n\nRespond with valid JSON ONLY matching keys: summary, key_clauses, risks, action_items, disclaimer.`
+              : systemInstruction,
+            store: false,
+            stream: false,
+          };
+          const retryInteraction = await ai.interactions.create(
+            fallbackPayload as unknown as Parameters<typeof ai.interactions.create>[0],
+            { maxRetries: 0 } as unknown as Parameters<typeof ai.interactions.create>[1]
+          );
+          const text = extractInteractionText(retryInteraction);
+          if (text) {
+            return { text, modelUsed: model };
+          }
+        } catch (innerErr) {
+          lastErr = innerErr;
+        }
+      }
+
+      console.warn(`[gemini-failover] ${model} failed (${status || 'err'}): ${rawMsg.slice(0, 180)}; trying next model.`);
+      continue;
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('All available Gemini models failed to respond.');
+}
+
 function mapGeminiError(err: unknown): { status: number; message: string } {
+  const status = extractErrorStatus(err);
   const rawMessage = err instanceof Error ? err.message : String(err);
   const lower = rawMessage.toLowerCase();
 
-  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('permission_denied')
+  ) {
     return {
       status: 502,
       message: 'The Gemini API key could not be authorized. Please check GEMINI_API_KEY in Settings > Secrets.',
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
     return {
       status: 429,
-      message: 'Analysis quota is temporarily reached. Please wait a moment and try again.',
+      message: 'All available AI models have temporarily reached their rate limit. Please wait a minute and try again.',
     };
   }
-  if (lower.includes('timeout') || lower.includes('deadline')) {
+  if (status === 504 || lower.includes('timeout') || lower.includes('deadline')) {
     return {
       status: 504,
       message: 'The analysis took too long to respond. Try uploading fewer pages at a time or retrying.',
     };
   }
-  if (lower.includes('too large') || lower.includes('payload')) {
+  if (status === 413 || lower.includes('too large') || lower.includes('payload')) {
     return {
       status: 413,
       message: 'The uploaded document pages are too large for a single request. Please retry with fewer pages per batch.',
@@ -72,7 +268,7 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
 
   return {
     status: 502,
-    message: 'Could not analyze the document right now. Please try again in a moment.',
+    message: 'Could not complete the document analysis right now. Please try again in a moment.',
   };
 }
 
@@ -100,11 +296,6 @@ function sanitizeAttachments(raw: unknown): MediaAttachment[] {
 
   return valid;
 }
-
-type InteractionContentBlock =
-  | { type: 'text'; text: string }
-  | { type: 'image'; mime_type: string; data: string }
-  | { type: 'document'; mime_type: string; data: string };
 
 function buildMediaBlocks(attachments: MediaAttachment[]): InteractionContentBlock[] {
   const blocks: InteractionContentBlock[] = [];
@@ -156,13 +347,33 @@ function formatConversationHistory(history: unknown): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, maxChars: MAX_DOCUMENT_CHARS, maxPages: 100 });
+  // Always return JSON (never Express HTML error pages) for body size / malformed JSON errors
+  app.use((err: { status?: number; type?: string }, _req: Request, res: Response, next: NextFunction) => {
+    if (err && (err.status === 413 || err.type === 'entity.too.large')) {
+      res.status(413).json({
+        error: 'The uploaded payload is too large for a single request. Please upload fewer pages or compress the file.',
+      });
+      return;
+    }
+    if (err && err.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    next(err);
   });
 
-  // Batch OCR / multimodal page transcription for scanned PDFs and multi-page image uploads
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      maxChars: MAX_DOCUMENT_CHARS,
+      maxPages: 100,
+      primaryModel: PRIMARY_MODEL,
+      fallbackModels: MODEL_CANDIDATES,
+    });
+  });
+
   app.post('/api/extract', async (req: Request, res: Response) => {
     const attachments = sanitizeAttachments(req.body?.attachments);
     if (attachments.length === 0) {
@@ -187,23 +398,12 @@ async function startServer() {
     ];
 
     try {
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const { text } = await runGeminiWithFailover({
+        ai,
+        task: 'extract',
         input,
-        system_instruction: EXTRACT_SYSTEM_INSTRUCTION,
-        store: false,
-        generation_config: {
-          thinking_level: 'low',
-        },
+        systemInstruction: EXTRACT_SYSTEM_INSTRUCTION,
       });
-
-      const text = interaction.output_text?.trim() || '';
-      if (!text) {
-        res.status(502).json({
-          error: 'Could not read text from the attached page(s). Please ensure the scan or photo is clear.',
-        });
-        return;
-      }
 
       res.json({ text });
     } catch (err) {
@@ -290,36 +490,39 @@ async function startServer() {
       : promptParts.join('\n');
 
     try {
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const { text: rawOutput } = await runGeminiWithFailover({
+        ai,
+        task: 'analyze',
         input,
-        system_instruction: ANALYZE_SYSTEM_INSTRUCTION,
-        store: false,
-        generation_config: {
-          thinking_level: 'low',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: ANALYSIS_RESPONSE_SCHEMA,
-        },
+        systemInstruction: ANALYZE_SYSTEM_INSTRUCTION,
+        jsonSchema: ANALYSIS_RESPONSE_SCHEMA,
       });
 
-      const rawOutput = interaction.output_text?.trim();
-      if (!rawOutput) {
-        res.status(502).json({
-          error: 'The analyzer returned an empty response. Please try again.',
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(extractJsonFromText(rawOutput));
+      } catch {
+        // One clean JSON recovery retry without strict schema wrapper
+        const { text: repaired } = await runGeminiWithFailover({
+          ai,
+          task: 'analyze',
+          input: `Convert the following legal analysis into strictly valid JSON with keys "summary", "key_clauses" (array of {clause, meaning}), "risks" (array of {risk, severity}), "action_items" (string array), and "disclaimer". Output JSON only.\n\n${rawOutput}`,
+          systemInstruction: 'Output strictly valid JSON only. No markdown or commentary.',
         });
-        return;
+        parsed = JSON.parse(extractJsonFromText(repaired));
       }
 
-      const jsonText = extractJsonFromText(rawOutput);
-      const parsed = JSON.parse(jsonText);
       const detectedCategory =
         documentCategory !== 'Legal Document'
           ? documentCategory
           : detectDocumentCategory(
-              `${parsed?.summary || ''} ${(parsed?.key_clauses || []).map((c: { clause?: string }) => c?.clause || '').join(' ')}`
+              `${String(parsed?.summary || '')} ${
+                Array.isArray(parsed?.key_clauses)
+                  ? parsed.key_clauses
+                      .map((c: { clause?: string }) => c?.clause || '')
+                      .join(' ')
+                  : ''
+              }`
             );
 
       const result = normalizeAnalysisResponse(parsed, {
@@ -393,23 +596,12 @@ async function startServer() {
         : promptParts.join('\n');
 
     try {
-      const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+      const { text: answer } = await runGeminiWithFailover({
+        ai,
+        task: 'followup',
         input,
-        system_instruction: FOLLOWUP_SYSTEM_INSTRUCTION,
-        store: false,
-        generation_config: {
-          thinking_level: 'low',
-        },
+        systemInstruction: FOLLOWUP_SYSTEM_INSTRUCTION,
       });
-
-      const answer = interaction.output_text?.trim();
-      if (!answer) {
-        res.status(502).json({
-          error: 'Could not generate an answer. Please try rephrasing your question.',
-        });
-        return;
-      }
 
       res.json({
         answer,
@@ -444,7 +636,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LegalSaathi server running on http://localhost:${PORT}`);
+    console.log(`LegalSaathi server running on http://localhost:${PORT} (models: ${MODEL_CANDIDATES.join(' -> ')})`);
   });
 }
 

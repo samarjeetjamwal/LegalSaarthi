@@ -2,7 +2,8 @@
  * LegalSaathi — Cloudflare Worker API Proxy (worker.js)
  *
  * Stores GEMINI_API_KEY exclusively in Cloudflare Worker environment secrets,
- * never in frontend code.
+ * never in frontend code. Includes automatic multi-model failover so hitting
+ * one model's free-tier quota never breaks analysis.
  *
  * Endpoints:
  *   POST /api/extract   { attachments: [{ mimeType, data, name?, pageNumber? }] }
@@ -15,7 +16,7 @@ const MAX_DOCUMENT_CHARS = 200000;
 const MIN_DOCUMENT_CHARS = 30;
 const DEFAULT_DISCLAIMER =
   'This is not legal advice. Consult a lawyer for formal guidance.';
-const DEFAULT_MODEL = 'gemini-helium';
+const DEFAULT_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen'];
 
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
@@ -214,47 +215,63 @@ function normalizeAnalysis(raw, meta) {
   };
 }
 
-async function callGemini({ apiKey, model, systemInstruction, parts, expectJson }) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent`;
+async function callGeminiWithFailover({ env, systemInstruction, parts, expectJson }) {
+  const primary = env.GEMINI_MODEL && String(env.GEMINI_MODEL).trim();
+  const candidates = Array.from(new Set([primary, ...DEFAULT_MODELS].filter(Boolean)));
+  let lastError = null;
+  let lastStatus = 502;
 
-  const payload = {
-    system_instruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: 'user', parts }],
-    ...(expectJson
-      ? {
-          generationConfig: {
-            responseMimeType: 'application/json',
-          },
+  for (const model of candidates) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent`;
+
+    const payload = {
+      system_instruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: 'user', parts }],
+      ...(expectJson ? { generationConfig: { responseMimeType: 'application/json' } } : {}),
+    };
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        lastStatus = res.status;
+        lastError = new Error(`Gemini API ${res.status} (${model}): ${errText.slice(0, 200)}`);
+        lastError.httpStatus = res.status;
+        if (res.status === 401 || res.status === 403) {
+          throw lastError;
         }
-      : {}),
-  };
+        continue;
+      }
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify(payload),
-  });
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts
+        ?.map((part) => part.text || '')
+        .join('')
+        .trim();
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API ${res.status}: ${errText}`);
+      if (text) {
+        return text;
+      }
+      lastError = new Error(`Empty response from ${model}.`);
+    } catch (err) {
+      lastError = err;
+      if (err?.httpStatus === 401 || err?.httpStatus === 403) throw err;
+    }
   }
 
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text || '')
-    .join('')
-    .trim();
-
-  if (!text) {
-    throw new Error('Empty response from Gemini API.');
-  }
-  return text;
+  const wrapped = lastError || new Error('All Gemini models failed.');
+  wrapped.httpStatus = lastStatus;
+  throw wrapped;
 }
 
 export default {
@@ -267,7 +284,16 @@ export default {
     }
 
     if (url.pathname === '/api/health' && request.method === 'GET') {
-      return jsonResponse({ ok: true, maxChars: MAX_DOCUMENT_CHARS, maxPages: 100 }, 200, corsHeaders);
+      return jsonResponse(
+        {
+          ok: true,
+          maxChars: MAX_DOCUMENT_CHARS,
+          maxPages: 100,
+          fallbackModels: DEFAULT_MODELS,
+        },
+        200,
+        corsHeaders
+      );
     }
 
     if (url.pathname === '/api/extract' && request.method === 'POST') {
@@ -296,9 +322,8 @@ export default {
       }
 
       try {
-        const text = await callGemini({
-          apiKey: env.GEMINI_API_KEY,
-          model: env.GEMINI_MODEL || DEFAULT_MODEL,
+        const text = await callGeminiWithFailover({
+          env,
           systemInstruction: EXTRACT_SYSTEM_PROMPT,
           parts: buildParts(
             attachments,
@@ -308,18 +333,15 @@ export default {
         });
         return jsonResponse({ text }, 200, corsHeaders);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        const statusMatch = msg.match(/Gemini API (\d{3})/);
-        const status = statusMatch ? Number(statusMatch[1]) : 502;
-        const safeStatus = status === 429 ? 429 : status === 413 ? 413 : 502;
+        const status = err?.httpStatus === 429 ? 429 : err?.httpStatus === 413 ? 413 : 502;
         return jsonResponse(
           {
             error:
-              safeStatus === 429
-                ? 'Rate limit reached while reading pages. Retrying shortly.'
-                : `Could not read text from the attached pages (${statusMatch ? `API ${statusMatch[1]}` : 'upstream error'}). Please try again.`,
+              status === 429
+                ? 'All available AI models have temporarily reached their rate limit. Please wait a minute and try again.'
+                : `Could not read text from the attached pages (${err?.httpStatus || 'upstream error'}). Please try again.`,
           },
-          safeStatus,
+          status,
           corsHeaders
         );
       }
@@ -391,14 +413,28 @@ export default {
         : `Analyze this entire Indian legal document${pageNote} from the attached PDF/image page(s) and return the structured JSON explanation.`;
 
       try {
-        const rawOut = await callGemini({
-          apiKey: env.GEMINI_API_KEY,
-          model: env.GEMINI_MODEL || DEFAULT_MODEL,
+        const rawOut = await callGeminiWithFailover({
+          env,
           systemInstruction: ANALYZE_SYSTEM_PROMPT,
           parts: attachments.length > 0 ? buildParts(attachments, promptText) : [{ text: promptText }],
           expectJson: true,
         });
-        const parsed = JSON.parse(extractJson(rawOut));
+        let parsed;
+        try {
+          parsed = JSON.parse(extractJson(rawOut));
+        } catch {
+          const repaired = await callGeminiWithFailover({
+            env,
+            systemInstruction: 'Output strictly valid JSON only. No markdown or commentary.',
+            parts: [
+              {
+                text: `Convert the following legal analysis into strictly valid JSON with keys "summary", "key_clauses" (array of {clause, meaning}), "risks" (array of {risk, severity}), "action_items" (string array), and "disclaimer". Output JSON only.\n\n${rawOut}`,
+              },
+            ],
+            expectJson: true,
+          });
+          parsed = JSON.parse(extractJson(repaired));
+        }
         const finalCategory =
           documentCategory !== 'Legal Document'
             ? documentCategory
@@ -415,10 +451,16 @@ export default {
           ...(typeof scannedPages === 'number' && scannedPages > 0 ? { scannedPages } : {}),
         });
         return jsonResponse(normalized, 200, corsHeaders);
-      } catch {
+      } catch (err) {
+        const status = err?.httpStatus === 429 ? 429 : 502;
         return jsonResponse(
-          { error: 'Could not analyze the document right now. Please try again.' },
-          502,
+          {
+            error:
+              status === 429
+                ? 'All available AI models have temporarily reached their rate limit. Please wait a minute and try again.'
+                : 'Could not analyze the document right now. Please try again.',
+          },
+          status,
           corsHeaders
         );
       }
@@ -479,18 +521,23 @@ export default {
         .join('\n');
 
       try {
-        const answer = await callGemini({
-          apiKey: env.GEMINI_API_KEY,
-          model: env.GEMINI_MODEL || DEFAULT_MODEL,
+        const answer = await callGeminiWithFailover({
+          env,
           systemInstruction: FOLLOWUP_SYSTEM_PROMPT,
           parts: attachments.length > 0 ? buildParts(attachments, prompt) : [{ text: prompt }],
           expectJson: false,
         });
         return jsonResponse({ answer, disclaimer: DEFAULT_DISCLAIMER }, 200, corsHeaders);
-      } catch {
+      } catch (err) {
+        const status = err?.httpStatus === 429 ? 429 : 502;
         return jsonResponse(
-          { error: 'Could not answer your question right now. Please try again.' },
-          502,
+          {
+            error:
+              status === 429
+                ? 'All available AI models have temporarily reached their rate limit. Please wait a minute and try again.'
+                : 'Could not answer your question right now. Please try again.',
+          },
+          status,
           corsHeaders
         );
       }

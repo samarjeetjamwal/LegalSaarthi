@@ -24,7 +24,11 @@ class ApiHttpError extends Error {
   }
 }
 
-async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+async function readErrorMessage(
+  response: Response,
+  fallback: string,
+  endpointPath = '/api/extract'
+): Promise<string> {
   const raw = await response.text().catch(() => '');
   if (raw) {
     try {
@@ -44,7 +48,7 @@ async function readErrorMessage(response: Response, fallback: string): Promise<s
     return 'Rate limit reached temporarily (HTTP 429). Waiting briefly before retrying...';
   }
   if (response.status === 404) {
-    return 'The /api/extract endpoint was not found (HTTP 404). Make sure the backend or Cloudflare Worker (worker.js) is updated.';
+    return `The ${endpointPath} endpoint was not found (HTTP 404). Make sure the backend or Cloudflare Worker (worker.js) is updated.`;
   }
   if (response.status === 504 || response.status === 502) {
     return `The server timed out while reading these pages (HTTP ${response.status}). Retrying with smaller batches...`;
@@ -54,6 +58,58 @@ async function readErrorMessage(response: Response, fallback: string): Promise<s
   }
 
   return `${fallback} (HTTP ${response.status})`;
+}
+
+async function postAnalyzeWithRetry(
+  body: Record<string, unknown>,
+  onProgress?: (status: string) => void
+): Promise<AnalysisResult> {
+  const maxAttempts = 2;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await fetch(apiUrl('/api/analyze'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      if (!response.ok) {
+        const msg = await readErrorMessage(
+          response,
+          'Could not analyze the document. Please try again in a moment.',
+          '/api/analyze'
+        );
+        throw new ApiHttpError(msg, response.status);
+      }
+
+      const payload = await response.json().catch(() => null);
+      if (!payload) {
+        throw new ApiHttpError(
+          'The analyzer returned an unreadable response. Please try again.',
+          502
+        );
+      }
+
+      return payload as AnalysisResult;
+    } catch (err) {
+      lastError = err;
+      const status = err instanceof ApiHttpError ? err.status : 0;
+      const retryable = status === 0 || status === 429 || status === 502 || status === 504;
+      if (!retryable || attempt >= maxAttempts) {
+        throw err instanceof Error
+          ? err
+          : new Error('Could not analyze the document right now. Please try again.');
+      }
+      onProgress?.('Retrying analysis automatically...');
+      await sleep(2200);
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Could not analyze the document right now. Please try again.');
 }
 
 async function extractBatchOnce(attachments: MediaAttachment[]): Promise<string> {
@@ -168,32 +224,18 @@ export async function analyzeDocument(params: {
       onProgress?.('Analyzing your document text...');
     }
 
-    const response = await fetch(apiUrl('/api/analyze'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const payload = await postAnalyzeWithRetry(
+      {
         text,
         attachments: hasAttachments ? batches[0] : undefined,
         pageCount,
         scannedPages,
-      }),
-    });
-
-    if (!response.ok) {
-      const msg = await readErrorMessage(
-        response,
-        'Could not analyze the document. Please try again in a moment.'
-      );
-      throw new Error(msg);
-    }
-
-    const payload = await response.json().catch(() => null);
-    if (!payload) {
-      throw new Error('The analyzer returned an unreadable response. Please try again.');
-    }
+      },
+      onProgress
+    );
 
     return {
-      ...(payload as AnalysisResult),
+      ...payload,
       extractedText: text,
     };
   }
@@ -261,31 +303,17 @@ export async function analyzeDocument(params: {
         : 'Analyzing full document for clauses and risks...'
   );
 
-  const response = await fetch(apiUrl('/api/analyze'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  const payload = await postAnalyzeWithRetry(
+    {
       text: combinedText,
       pageCount,
       scannedPages,
-    }),
-  });
-
-  if (!response.ok) {
-    const msg = await readErrorMessage(
-      response,
-      'Could not analyze the combined document. Please try again.'
-    );
-    throw new Error(msg);
-  }
-
-  const payload = await response.json().catch(() => null);
-  if (!payload) {
-    throw new Error('The analyzer returned an unreadable response. Please try again.');
-  }
+    },
+    onProgress
+  );
 
   return {
-    ...(payload as AnalysisResult),
+    ...payload,
     extractedText: combinedText,
   };
 }
@@ -306,7 +334,8 @@ export async function askFollowupQuestion(params: {
   if (!response.ok) {
     const msg = await readErrorMessage(
       response,
-      'Could not answer your question right now. Please try again.'
+      'Could not answer your question right now. Please try again.',
+      '/api/followup'
     );
     throw new Error(msg);
   }
